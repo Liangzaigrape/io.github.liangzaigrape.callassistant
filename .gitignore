@@ -4,6 +4,12 @@ build/
 app/build/
 local.properties
 
+# 签名密钥（禁止入库！请自行备份）
+keystore.properties
+*.jks
+*.keystore
+signing/
+
 # Android
 *.apk
 *.aab

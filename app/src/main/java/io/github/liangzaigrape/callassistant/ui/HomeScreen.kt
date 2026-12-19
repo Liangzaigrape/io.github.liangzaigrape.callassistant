@@ -225,12 +225,74 @@ fun HomeScreen() {
                         title = "模块信息",
                         summary = "作用域：com.android.incallui · DexKit 动态适配 · miuix 0.9.5",
                         onClick = {
-                            Toast.makeText(context, "接听助手 v${BuildConfig.VERSION_NAME}\nLSP API 102 · DexKit 2.3.1\nmiuix 0.9.5-rc06", Toast.LENGTH_LONG).show()
+                            openRepoPage(context)
                         },
                     )
                 }
                 Spacer(modifier = Modifier.height(24.dp))
             }
+        }
+    }
+}
+
+/** 仓库地址 */
+private const val REPO_URL = "https://github.com/Liangzaigrape/CallAssistant"
+
+/**
+ * 「模块信息」点击后跳转到系统外部浏览器打开项目仓库页面。
+ *
+ * 优先使用系统注册的**默认浏览器**（RoleHolder），其次挑选 label/package 形似浏览器的应用，
+ * 最后退回系统的通用 VIEW 处理。整条链路都不会跳回本应用自身。
+ */
+private fun openRepoPage(context: android.content.Context) {
+    val uri = android.net.Uri.parse(REPO_URL)
+    val viewIntent = android.content.Intent(android.content.Intent.ACTION_VIEW, uri).apply {
+        addCategory(android.content.Intent.CATEGORY_BROWSABLE)
+        addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+
+    val pm = context.packageManager
+
+    // 1) 系统默认浏览器（RoleHolder）—— 最准确
+    val defaultBrowser = runCatching {
+        pm.queryIntentActivities(
+            android.content.Intent(android.content.Intent.ACTION_VIEW, uri).apply {
+                addCategory(android.content.Intent.CATEGORY_BROWSABLE)
+            },
+            android.content.pm.PackageManager.MATCH_DEFAULT_ONLY,
+        ).firstOrNull()
+    }.getOrNull()
+
+    // 2) 兜底：挑选一个真正的浏览器（label 或 package 含 browser / 浏览器 / chrome）
+    val browserLike = runCatching {
+        pm.queryIntentActivities(viewIntent, 0)
+            .filter { it.activityInfo.packageName != context.packageName }
+            .filter { info ->
+                val label = runCatching { info.loadLabel(pm).toString().lowercase() }.getOrDefault("")
+                val pkg = info.activityInfo.packageName.lowercase()
+                label.contains("browser") || label.contains("浏览器") ||
+                        pkg.contains("browser") || pkg.contains("chrome")
+            }
+    }.getOrNull().orEmpty()
+
+    val target = defaultBrowser ?: browserLike.firstOrNull()
+    if (target != null) {
+        viewIntent.setClassName(target.activityInfo.packageName, target.activityInfo.name)
+    }
+
+    try {
+        context.startActivity(viewIntent)
+    } catch (_: android.content.ActivityNotFoundException) {
+        // 实在找不到浏览器：退回系统默认处理方式
+        try {
+            context.startActivity(
+                android.content.Intent(android.content.Intent.ACTION_VIEW, uri).apply {
+                    addCategory(android.content.Intent.CATEGORY_BROWSABLE)
+                    addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+            )
+        } catch (_: android.content.ActivityNotFoundException) {
+            Toast.makeText(context, "未找到可用的浏览器，请手动访问：$REPO_URL", Toast.LENGTH_LONG).show()
         }
     }
 }

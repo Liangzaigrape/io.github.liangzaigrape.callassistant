@@ -17,7 +17,7 @@
 
 ## 😤 为什么会有这个项目
 
-先说句实在话：**HyperOS 4 至今没有原生支持「来电自动接听」和「接通后自动免提」**。
+先说句实在话：**HyperOS 4 至今没有原生支持「接通后自动免提」**。
 
 这对年轻用户也许无所谓，但对**相当一部分老年用户是真的用不了**：
 
@@ -25,16 +25,15 @@
 - 行动不便 → 没办法把手机凑到耳边接听，也没法按免提键
 - 家属不在身边 → 需要手机能"自己接、自己开免提"，让老人能隔着房间说话
 
-系统原生设置里有个「**自动接听**」的开关，但它藏在深埋的选项里，而且**不提供接通后自动免提**；
-更过分的是，部分 MIUI/HyperOS 版本里这个开关要么消失、要么只对特定场景生效、要么形同虚设。
-
-于是老人要么学不会设置，要么根本找不到设置，要么设置完发现不生效。
+系统原生设置里**确实有一个「自动接听」的开关**（藏在「通话助手 / 电话」这类设置项里，需要翻找才能发现），
+所以自动接听本身不算缺失，HyperOS 也确实做了这个考虑。但**接通后自动免提**就完全没有原生选项了 ——
+「手机放桌上、隔空说话」这个最常见的免手接听场景，在系统里始终没能闭环。
 
 **这个项目就是来补这个洞的**：一个轻量、无广告、不联网的 Xposed 模块，装上之后来电自动接听、自动开免提，
 **不折腾任何系统设置**，长按接听、拒接这些原生操作也照常可用。
 
 > 顺便说一句：小米把「关怀模式」「极简模式」做得挺好，锁屏大字、超级小字体都挺实用，
-> 但就是**偏偏在最要命的"接个电话"这件事上不给一个开关**。这真的有点说不过去。
+> 但就是**偏偏在"接通后自动开免提"这件事上不给一个开关**。这真的有点说不过去。
 
 ---
 
@@ -106,13 +105,20 @@ cd CallAssistant
 cp local.properties.sample local.properties
 # 编辑 local.properties 填入 sdk.dir
 
+# 配置正式签名（可选；不配置则回退到 debug 签名）
+cp keystore.properties.sample keystore.properties
+# 编辑 keystore.properties 填入自己的密钥库信息
+
 # 若无法直连 dl.google.com，在 gradle.properties 中设置：
 #   useChinaMirror=true
 
 ./gradlew :app:assembleRelease
 ```
 
-产物位于 `app/build/outputs/apk/release/app-release.apk`（当前使用 debug 签名，正式发布请自行配置签名）。
+产物位于 `app/build/outputs/apk/release/app-release.apk`。
+
+> 仓库中的 Release 产物已使用正式签名。若你自行构建并希望覆盖升级，请使用**同一把密钥**，
+> 否则 Android 会拒绝安装。请妥善备份自己的 `.jks` 与密码 —— 丢失将无法再发布可覆盖升级的版本。
 
 ---
 
@@ -156,60 +162,6 @@ App 进程与 `InCallUI` 进程是两个进程，通过 **LSPosed Remote Prefere
 
 ---
 
-## 🐛 踩坑记录
-
-开发过程中踩到的坑，都写在这里供参考（也是这个项目最有价值的部分）：
-
-### 1. `am force-stop` 会让来电界面彻底不弹
-
-`am force-stop com.android.incallui` 会把 PackageManager 中的 `stopped` 置为 `true`，
-telecom 框架随后**不再绑定 `InCallService`** —— 表现为「来电完全没有接听界面」。
-表现为「来电完全没有接听界面」。
-
-**正确做法**：`kill -9 <pid>` 结束进程 + `cmd package unstop --user 0 com.android.incallui` 清除标记。
-
-### 2. 后台线程触发宿主类静态初始化会崩溃
-
-在 DexKit 后台线程里 `Class.forName(name, true, cl)` 会触发宿主类的 `<clinit>`，
-而 InCallUI 的 `CallList` 静态初始化需要**主线程 Looper**（内部创建 `Handler`）：
-
-```
-java.lang.RuntimeException: Can't create handler inside thread Thread[ca-dexkit,5,main]
-                        that has not called Looper.prepare()
-```
-
-**正确做法**：`Class.forName(name, false, cl)`（不触发初始化）+ Hook 安装切回主线程。
-
-### 3. 模块注入有数百毫秒延迟，会漏掉首次来电事件
-
-LSPosed 在进程启动时注入模块，而 `InCallUI` 是被 telephony **按需 bind** 的 ——
-注入完成前发生的来电，`onCallAdded` 根本不会被触发。
-
-**正确做法**：加一条 **500ms 轮询兜底**，定期查询 `CallList.getIncomingCall()`。
-
-### 4. callId 会被复用，集合不清会导致漏接
-
-HyperOS 的 callId 形如 `Call_0` / `Call_1`，**会被复用**。
-若把已处理的 id 永久留在集合里，后续同 id 的来电会被判重跳过 —— 表现为「有时能接、有时不能」。
-
-**正确做法**：接听成功后立即把 id 移出「待处理」集合；通话结束时双向清理。
-
-### 5. 不要用 AOSP `Call.answer()` 直调替 `TelecomAdapter.answerCall`
-
-理论上直调 `android.telecom.Call.answer(int)` 更"干净"（不走 UI 流程），
-但在 HyperOS 上**不生效**（缺少 InCallUI 侧的通话状态同步），表现为自动接听完全失效。
-
-**结论**：以 `TelecomAdapter.answerCall()` 为准。
-
-### 6. 给轮询加严格状态过滤反而会漏接
-
-InCallUI 层状态与 telecom 层状态存在**同步时序差**。
-要求"必须同时满足 INCOMING + telecom RINGING"会导致漏接。
-
-**正确做法**：检测层保持宽松，防重复交给 id 集合处理。
-
----
-
 ## 🙏 致谢
 
 本项目离不开以下开源项目的付出：
@@ -225,13 +177,6 @@ InCallUI 层状态与 telecom 层状态存在**同步时序差**。
 | [Kotlin](https://kotlinlang.org) | 语言 |
 | [Gradle](https://gradle.org) / [AGP](https://developer.android.com/build) | 构建工具链 |
 
-也感谢：
-
-- **小米 HyperOS 的 InCallUI 团队** —— 尽管缺少自动接听开关，但他们的代码结构相对清晰，
-  让 DexKit 特征定位这条路走得通
-- **ResuKISU / KernelSU** —— 提供 root 能力，是「一键重启作用域」功能的基础
-- **LSPosed 社区** —— 提供了优秀的现代模块 API 设计
-
 ---
 
 ## 🤖 辅助开发的模型
@@ -243,7 +188,7 @@ InCallUI 层状态与 telecom 层状态存在**同步时序差**。
 - libxposed API 102 的 Hook 拦截器与 Remote Preferences 集成
 - Gradle / AGP / Kotlin 工具链的版本冲突排查（AGP 9 内置 Kotlin 与 miuix 的 Kotlin 2.5 元数据兼容问题）
 - miuix 组件 API 的适配
-- 现场 logcat 排障与 bug 修复（含上述 6 个坑的定位）
+- 现场 logcat 排障与 bug 修复
 
 同时特别感谢 **[MiniMax](https://www.minimaxi.com/)** 的 **MiniMax M2** 模型 ——
 本会话的运行与工具编排由 WorkBuddy 环境承载，模型在多轮工具调用、长时间上下文保持与
