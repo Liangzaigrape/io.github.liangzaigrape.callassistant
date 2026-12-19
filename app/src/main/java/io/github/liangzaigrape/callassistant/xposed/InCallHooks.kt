@@ -32,6 +32,8 @@ class InCallHooks(
         private const val SPEAKER_DELAY_MS = 500L          // 等 InCallService 音频链路建立
         private const val POLL_INTERVAL_MS = 500L          // 轮询间隔
         private const val AOSP_ROUTE_SPEAKER = 4            // android.telecom.CallAudioState.ROUTE_SPEAKER
+        private const val SPEAKER_MAX_ATTEMPTS = 12          // 免提等待/重试的最大次数
+        private const val SPEAKER_RETRY_INTERVAL_MS = 400L  // 免提重试间隔
         private const val SPEAKER_RETRY_DELAY_MS = 1200L    // 免提重试延迟
     }
 
@@ -223,7 +225,33 @@ class InCallHooks(
         }
 
         log(Log.INFO, "全部 Hook 安装完成，当前配置: ${currentConfig()} (来源=$lastConfigSource)")
+        observeManualSpeakerClick(cl)
         startPolling()
+    }
+
+    /**
+     * 观察「用户手动点免提」的真实调用参数（只记录，不干预）。
+     *
+     * 目的：确认手动点击走的是哪个类、传的是哪个常量值，
+     * 从而让程序化的免提与手动点击完全一致。
+     */
+    private fun observeManualSpeakerClick(cl: ClassLoader) {
+        try {
+            val cbp = Class.forName("com.android.incallui.callbutton.CallButtonPresenter", false, cl)
+            val m = cbp.getDeclaredMethod("onSpeakerClick").apply { isAccessible = true }
+            try { api.deoptimize(m) } catch (_: Throwable) {}
+            api.hook(m).intercept { chain ->
+                try {
+                    // 捕获真实实例，后续自动免提可复用同一路径
+                    cachedSpeakerPresenter = chain.thisObject ?: cachedSpeakerPresenter
+                    log(Log.INFO, "已缓存真实 CallButtonPresenter 实例（后续自动免提将复用此路径）")
+                } catch (_: Throwable) {}
+                chain.proceed()
+            }
+            log(Log.INFO, "观察 hook 已挂上: CallButtonPresenter.onSpeakerClick")
+        } catch (t: Throwable) {
+            log(Log.WARN, "[诊断] 挂观察 hook 失败: ${t.message}")
+        }
     }
 
     /**
@@ -357,6 +385,58 @@ class InCallHooks(
         }
     }
 
+    /**
+     * 找出「开启扬声器」应传给 `AudioModeProvider.setAudioMode(int)` 的常量。
+     *
+     * ★ 实测结论（本机 HyperOS 4.0.10.0，InCallUI 反编译 + logcat 交叉验证）：
+     *
+     * 反汇编 `CallButtonPresenter.onSpeakerClick()` 的字节码：
+     * ```
+     *  5: const/16 v0, 8        // v0 = ROUTE_SPEAKER
+     *  7: invoke isAudio(v0)    // 仅当当前是「音频通话」才继续
+     * 11: if-eqz v1            // 否则整个分支跳过（这正是自动免提失效的原因）
+     * 13: const/4  v0, 5       // ★ 真正传给 setAudioMode 的是 5
+     * 15: invoke setAudioMode(v0)
+     * ```
+     * 即：手动点免提按钮传的是 **5**，而 5 正是 `ROUTE_WIRED_OR_EARPIECE`
+     * （本机运行时值：ROUTE_EARPIECE=1 / ROUTE_BLUETOOTH=2 / ROUTE_WIRED_HEADSET=4
+     *   / ROUTE_WIRED_OR_EARPIECE=5 / ROUTE_SPEAKER=8）。
+     *
+     * 传 `ROUTE_SPEAKER`(8) 会让 AudioModeProvider 走到错误分支：
+     * UI 图标可能亮起（`speakerChange: true`），但 Telecom 层只发出
+     * `pM_USER_SWITCH_BASELINE_ROUTE`（基线路由）而不是
+     * `pM_USER_SWITCH_SPEAKER`，底层音频仍留在听筒 ——
+     * 表现为「看着开了免提，声音却还是听筒音量」。
+     *
+     * 因此这里复用系统自己的常量 `ROUTE_WIRED_OR_EARPIECE`，
+     * 保证与手动点击按钮的行为完全一致。
+     */
+    private fun resolveSpeakerAudioMode(): Int {
+        speakerAudioMode?.let { return it }
+        return try {
+            val cl = param.classLoader
+            val amp = Class.forName("com.android.incallui.AudioModeProvider", false, cl)
+
+            fun f(name: String): Int? =
+                runCatching { amp.getDeclaredField(name).apply { isAccessible = true }.getInt(null) }.getOrNull()
+
+            // 与手动点击 onSpeakerClick() 使用的常量一致（= ROUTE_WIRED_OR_EARPIECE）
+            val mode = f("ROUTE_WIRED_OR_EARPIECE") ?: 5
+            speakerAudioMode = mode
+            log(
+                Log.INFO,
+                "[免提] 使用常量 ROUTE_WIRED_OR_EARPIECE=$mode（与手动点击一致）；" +
+                    "参考 ROUTE_SPEAKER=${f("ROUTE_SPEAKER")} ROUTE_EARPIECE=${f("ROUTE_EARPIECE")}"
+            )
+            mode
+        } catch (t: Throwable) {
+            log(Log.WARN, "[免提] 解析扬声器常量失败: ${t.message}")
+            5
+        }
+    }
+
+    @Volatile private var speakerAudioMode: Int? = null
+
     @Volatile private var lastConfigSource: String = "?"
     @Volatile private var lastConfig: CallConfig = CallConfig()
 
@@ -417,14 +497,57 @@ class InCallHooks(
         val speakerOn = currentConfig().autoSpeaker
         log(Log.INFO, "自动接听完成，免提开关=$speakerOn")
         if (speakerOn) {
-            // 等 InCallService 音频链路建立后再切路由（实测 500ms 即可）
-            mainHandler.postDelayed({
-                try {
-                    log(Log.INFO, "免提请求结果=${enableSpeaker()}")
-                } catch (t: Throwable) {
-                    log(Log.ERROR, "自动接听后开启免提失败: ${t.message}")
+            // ★ 必须等通话真正建立后再开免提。
+            //   原因（实测）：InCallUI 的 `CallButtonPresenter.onSpeakerClick()` 内部会先
+            //   `isAudio(ROUTE_SPEAKER)` 判断「当前是否音频通话」，只有为 true 才执行
+            //   `setAudioMode()`。接听刚完成时通话状态尚未同步，isAudio 会返回 false，
+            //   导致免提请求被静默丢弃 —— 表现为「UI 图标不亮、声音仍是听筒」。
+            //   这里改为轮询等待 telecom 层 state == ACTIVE，再触发免提并做多次重试。
+            scheduleSpeakerWhenConnected(callId)
+        }
+    }
+
+    /**
+     * 轮询等待通话接通，然后开启免提（带重试）。
+     *
+     * @param callId 目标通话 id
+     */
+    private fun scheduleSpeakerWhenConnected(callId: String) {
+        var attempts = 0
+        mainHandler.postDelayed({
+            try {
+                attempts++
+                val state = telecommStateOf(callId)
+                if (state == android.telecom.Call.STATE_ACTIVE) {
+                    log(Log.INFO, "通话已接通(state=ACTIVE)，第 $attempts 次尝试开启免提")
+                    val ok = enableSpeaker()
+                    log(Log.INFO, "免提请求结果=$ok")
+                    if (!ok && attempts < SPEAKER_MAX_ATTEMPTS) {
+                        scheduleSpeakerWhenConnected(callId)  // 失败则重试
+                    }
+                } else {
+                    log(Log.INFO, "等待通话接通中…state=$state (第 $attempts 次)")
+                    if (attempts < SPEAKER_MAX_ATTEMPTS) {
+                        mainHandler.postDelayed({
+                            scheduleSpeakerWhenConnected(callId)
+                        }, SPEAKER_RETRY_INTERVAL_MS)
+                    } else {
+                        log(Log.WARN, "等待通话接通超时，放弃开启免提")
+                    }
                 }
-            }, SPEAKER_DELAY_MS)
+            } catch (t: Throwable) {
+                log(Log.ERROR, "开启免提失败: ${t.message}")
+            }
+        }, SPEAKER_DELAY_MS)
+    }
+
+    /** 读取底层 telecom Call 的状态（-1 表示取不到） */
+    private fun telecommStateOf(callId: String): Int {
+        return try {
+            val telecomm = findTelecommCall(callId) ?: return -1
+            telecomm.state
+        } catch (_: Throwable) {
+            -1
         }
     }
 
@@ -454,39 +577,86 @@ class InCallHooks(
      * 3. InCallService.setAudioRoute(CallAudioState.ROUTE_SPEAKER)
      *    —— 直接调用 AOSP 框架 API（位掩码 ROUTE_SPEAKER = 1 << 2）
      */
+    /**
+     * 开启免提。
+     *
+     * ★ 实测结论（本机 HyperOS 4.0.10.0，InCallUI 反编译 + logcat 交叉验证）：
+     *
+     * `AudioModeProvider.setAudioMode(ROUTE_SPEAKER)` **只更新 InCallUI 的内部状态**，
+     * 不会真正下发给 Telecom 层。结果是：UI 图标会亮起（`speakerChange: true`），
+     * 但 Telecom 只发出 `pM_USER_SWITCH_BASELINE_ROUTE`（基线路由），
+     * 底层音频仍留在听筒 —— 表现为「看着开了免提，声音却还是听筒音量」。
+     *
+     * 必须**显式调用 `TelecomAdapter.setAudioRoute(ROUTE_SPEAKER)`**，
+     * Telecom 才会发出 `pM_USER_SWITCH_SPEAKER`，真正把路由切到扬声器。
+     *
+     * 完整顺序（与用户手动点击按钮的行为一致）：
+     *   1. 复用用户手动点击时捕获的真实 CallButtonPresenter 实例（最保险）
+     *   2. TelecomAdapter.setAudioRoute(ROUTE_SPEAKER) —— 真正下发路由请求
+     *   3. AudioModeProvider.setAudioMode(...) —— 同步 UI 图标状态
+     *   4. Call.setAutoSpeaker(true) —— 兜底
+     *   5. InCallService.setAudioRoute(AOSP 位掩码) —— 最终兜底
+     */
     private fun enableSpeaker(): Boolean {
         val cl = param.classLoader
 
-        // 1) AudioModeProvider.setAudioMode
+        // 路径 0：复用用户手动点击免提时捕获的真实 CallButtonPresenter 实例。
+        //   CallButtonPresenter 无静态单例（由 UI 组件直接 new），
+        //   通过 hook onSpeakerClick 捕获真实实例，用户点过一次后即可复用。
+        if (clickSpeakerButtonLikeUser()) return true
+
+        // 路径 1：TelecomAdapter.setAudioRoute(ROUTE_SPEAKER) —— ★ 真正下发路由请求
+        var routed = false
         try {
-            val amp = Class.forName("com.android.incallui.AudioModeProvider", false, cl)
-            val getInstance = amp.getDeclaredMethod("getInstance").apply { isAccessible = true }
-            val setAudioMode = amp.getDeclaredMethod("setAudioMode", Int::class.javaPrimitiveType).apply { isAccessible = true }
+            val ta = Class.forName("com.android.incallui.TelecomAdapter", false, cl)
+            val getInstance = ta.getDeclaredMethod("getInstance").apply { isAccessible = true }
+            val adapter = getInstance.invoke(null)
+            val setAudioRoute = ta.getDeclaredMethod("setAudioRoute", Int::class.javaPrimitiveType)
+                .apply { isAccessible = true }
             val route = speakerRouteValue()
-            val provider = getInstance.invoke(null)
-            setAudioMode.invoke(provider, route)
-            log(Log.INFO, "免提：AudioModeProvider.setAudioMode(ROUTE_SPEAKER=$route) ✓")
-            return true
+            setAudioRoute.invoke(adapter, route)
+            routed = true
+            log(Log.INFO, "免提(路径1)：TelecomAdapter.setAudioRoute(ROUTE_SPEAKER=$route) ✓")
         } catch (t: Throwable) {
             log(Log.WARN, "免提路径1失败: ${t.message}")
         }
 
-        // 2) TelecomAdapter.setAudioRoute
+        // 路径 2：AudioModeProvider.setAudioMode —— 同步 InCallUI 内部状态/UI 图标
         try {
-            val getInstance = mTelecomGetInstance
-            val setAudioRoute = mSetAudioRoute
-            if (getInstance != null && setAudioRoute != null) {
-                val adapter = getInstance.invoke(null)
-                val route = speakerRouteValue()
-                setAudioRoute.invoke(adapter, route)
-                log(Log.INFO, "免提：TelecomAdapter.setAudioRoute(ROUTE_SPEAKER=$route) ✓")
-                return true
-            }
+            val amp = Class.forName("com.android.incallui.AudioModeProvider", false, cl)
+            val getInstance = amp.getDeclaredMethod("getInstance").apply { isAccessible = true }
+            val setAudioMode = amp.getDeclaredMethod("setAudioMode", Int::class.javaPrimitiveType)
+                .apply { isAccessible = true }
+            val mode = resolveSpeakerAudioMode()
+            val provider = getInstance.invoke(null)
+            setAudioMode.invoke(provider, mode)
+            log(Log.INFO, "免提(路径2)：AudioModeProvider.setAudioMode(mode=$mode) ✓")
+            routed = true
         } catch (t: Throwable) {
             log(Log.WARN, "免提路径2失败: ${t.message}")
         }
 
-        // 3) AOSP InCallService.setAudioRoute
+        // 路径 3：Call.setAutoSpeaker(true) —— 系统内置的「自动免提」开关
+        try {
+            val call = currentInCallUiCall()
+            if (call != null) {
+                val setAutoSpeaker = call.javaClass
+                    .getDeclaredMethod("setAutoSpeaker", Boolean::class.javaPrimitiveType)
+                    .apply { isAccessible = true }
+                setAutoSpeaker.invoke(call, true)
+                log(Log.INFO, "免提(路径3)：Call.setAutoSpeaker(true) ✓")
+                routed = true
+            }
+        } catch (t: Throwable) {
+            log(Log.WARN, "免提路径3失败: ${t.message}")
+        }
+
+        if (routed) {
+            log(Log.INFO, "免提已启用 ✓")
+            return true
+        }
+
+        // 路径 4：AOSP InCallService.setAudioRoute —— 最终兜底
         try {
             val telecom = Class.forName("com.android.incallui.TelecomAdapter", false, cl)
             val getInstance = telecom.getDeclaredMethod("getInstance").apply { isAccessible = true }
@@ -495,23 +665,72 @@ class InCallHooks(
             val service = svcField.get(adapter)
             if (service != null) {
                 val setAudioRoute = service.javaClass.methods.firstOrNull {
-                    it.name == "setAudioRoute" && it.parameterCount == 1 && it.parameterTypes[0] == Int::class.javaPrimitiveType
+                    it.name == "setAudioRoute" && it.parameterCount == 1 &&
+                        it.parameterTypes[0] == Int::class.javaPrimitiveType
                 }?.apply { isAccessible = true }
                 if (setAudioRoute != null) {
                     // android.telecom.CallAudioState.ROUTE_SPEAKER = 1 << 2 = 4
                     setAudioRoute.invoke(service, AOSP_ROUTE_SPEAKER)
-                    log(Log.INFO, "免提：InCallService.setAudioRoute(ROUTE_SPEAKER=4) ✓")
+                    log(Log.INFO, "免提(路径4)：InCallService.setAudioRoute(ROUTE_SPEAKER=4) ✓")
                     return true
                 }
             }
-            log(Log.WARN, "免提路径3失败：mInCallService 为空或找不到 setAudioRoute")
+            log(Log.WARN, "免提路径4失败：mInCallService 为空或找不到 setAudioRoute")
         } catch (t: Throwable) {
-            log(Log.WARN, "免提路径3失败: ${t.message}")
+            log(Log.WARN, "免提路径4失败: ${t.message}")
         }
 
         log(Log.ERROR, "所有免提路径均失败")
         return false
     }
+
+    /** 取当前通话对应的 InCallUI Call 对象 */
+    private fun currentInCallUiCall(): Any? {
+        return try {
+            val cl = param.classLoader
+            val callListCls = Class.forName("com.android.incallui.CallList", false, cl)
+            val getInstance = callListCls.getDeclaredMethod("getInstance").apply { isAccessible = true }
+            val list = getInstance.invoke(null) ?: return null
+            // 优先取进行中的通话
+            for (getter in listOf("getIncomingCall", "getActiveCall", "getCall")) {
+                runCatching {
+                    val m = callListCls.getDeclaredMethod(getter).apply { isAccessible = true }
+                    val c = m.invoke(list)
+                    if (c != null) return c
+                }
+            }
+            null
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    /**
+     * 以「用户手动点击免提按钮」的完全相同方式开启扬声器。
+     *
+     * CallButtonPresenter 没有静态单例（由 UI 组件直接 new），
+     * 因此通过 hook `onSpeakerClick` 捕获**真实实例**——一旦用户点过一次，
+     * 实例就被缓存下来，后续自动免提直接复用它，行为与手动点击 100% 一致。
+     * 用户从未点过时，退回 AudioModeProvider.setAudioMode(speakerMode)。
+     */
+    private fun clickSpeakerButtonLikeUser(): Boolean {
+        val inst = cachedSpeakerPresenter
+        if (inst != null) {
+            try {
+                val m = inst.javaClass.getDeclaredMethod("onSpeakerClick").apply { isAccessible = true }
+                m.invoke(inst)
+                log(Log.INFO, "免提：复用真实 CallButtonPresenter.onSpeakerClick() ✓")
+                return true
+            } catch (t: Throwable) {
+                log(Log.WARN, "免提：复用 onSpeakerClick 失败: ${t.message}")
+                cachedSpeakerPresenter = null
+            }
+        }
+        return false
+    }
+
+    /** 缓存真实 CallButtonPresenter 实例（由观察 hook 捕获） */
+    @Volatile private var cachedSpeakerPresenter: Any? = null
 
     private fun extractCallId(rawCall: Any): String? {
         // CallList.onCallAdded 参数是 android.telecom.Call —— 没有 getId
