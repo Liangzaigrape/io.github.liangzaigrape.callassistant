@@ -253,7 +253,8 @@ InCallUI 层状态与 telecom 层状态存在**同步时序差**。
 
 ## 📄 开源协议
 
-本项目基于 **Apache License 2.0** 开源，详见 [LICENSE](LICENSE)。
+本项目基于 **Apache License 2.0** 开源，详见 [LICENSE](LICENSE)；
+第三方组件的归属声明见 [NOTICE](NOTICE)。
 
 你可以在遵守协议的前提下自由使用、修改、分发本项目，包括商业用途。
 协议要求的保留版权声明与变更说明，以及 `NOTICE` 文件的传递义务，请一并遵守。

@@ -1,0 +1,14 @@
+CallAssistant（接听助手）
+Copyright 2026 Liangzaigrape
+
+本产品包含以下第三方开源组件：
+
+- libxposed/api (io.github.libxposed:api) — Copyright libxposed contributors, Apache License 2.0
+- libxposed/service (io.github.libxposed:service) — Copyright libxposed contributors, Apache License 2.0
+- DexKit (org.luckypray:dexkit) — Copyright LuckyPray, Apache License 2.0 / LGPL-3.0（Core 部分）
+- miuix (top.yukonga.miuix.kmp:miuix-ui / miuix-preference / miuix-icons-symbol)
+  — Copyright compose-miuix-ui contributors, Apache License 2.0
+- Jetpack Compose / AndroidX — Copyright The Android Open Source Project, Apache License 2.0
+- Kotlin (org.jetbrains.kotlin:*) — Copyright JetBrains s.r.o., Apache License 2.0
+
+本项目自身以 Apache License 2.0 授权，详见 LICENSE 文件。
