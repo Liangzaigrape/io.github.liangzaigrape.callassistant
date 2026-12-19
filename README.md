@@ -42,7 +42,7 @@
 | 功能 | 说明 |
 |------|------|
 | 🔔 **自动接听来电** | 来电响铃后按设定延迟自动接听，延迟可按**毫秒**自定义（0 ~ 600000 ms） |
-| 🔊 **接听自动免提** | 接通后自动切换到扬声器（免提）模式，适合放桌上免手接听 |
+| 🔊 **接听自动免提** | 接通后自动切换到扬声器（免提）模式，**实际生效**（真扩音，非仅图标变化），适合放桌上免手接听 |
 | 🔄 **一键生效** | App 内提供「重启电话界面」按钮，root 授权后自动结束 InCallUI 进程使配置立即生效 |
 | 📊 **运行状态可视化** | 显示 Root 授权状态、LSPosed 服务连接状态、模块已注入的进程列表 |
 | ⚙️ **毫秒级延迟自定义** | 输入框直接填毫秒数，另有 1000 / 2000 / 3000 / 5000 快捷预设 |
@@ -133,9 +133,11 @@ cp keystore.properties.sample keystore.properties
 |---|---|---|
 | `com.android.incallui.CallList` | `onCallAdded(Call)` | 来电事件入口 |
 | `com.android.incallui.TelecomAdapter` | `answerCall(String, int)` | 执行接听 |
-| `com.android.incallui.TelecomAdapter` | `setAudioRoute(int)` | 音频路由 |
+| `com.android.incallui.TelecomAdapter` | `setAudioRoute(int)` | **真正下发音频路由请求**（开启免提的关键） |
 | `com.android.incallui.AnswerPresenter` | `onAnswer(int)` | 手动接听回调（用于自动免提） |
-| `com.android.incallui.AudioModeProvider` | `setAudioMode(int)` | 扬声器路由 |
+| `com.android.incallui.AudioModeProvider` | `setAudioMode(int)` | 同步 InCallUI 内部状态与 UI 图标 |
+| `com.android.incallui.Call` | `setAutoSpeaker(boolean)` | 免提兜底路径 |
+| `com.android.incallui.callbutton.CallButtonPresenter` | `onSpeakerClick()` | 观察 hook：缓存真实实例以复用手动点击路径 |
 
 ### DexKit 动态适配
 
@@ -155,13 +157,37 @@ HyperOS 的 InCallUI 存在混淆，且不同版本方法名可能变化。因�
 App 进程与 `InCallUI` 进程是两个进程，通过 **LSPosed Remote Preferences**（`callassistant_config`）
 共享配置，无需任何额外权限，也不需要 root 写文件。
 
-### 免提的三级降级
+### 开启免提的正确路径
 
-依次尝试，直到成功：
+免提看着简单，实则有个隐蔽的坑：**只调 `setAudioMode` 是不够的**。
 
-1. `AudioModeProvider.setAudioMode(ROUTE_SPEAKER)` —— 与 UI 上「扬声器」按钮同一条路径（常量空间一致，最可靠）
-2. `TelecomAdapter.setAudioRoute(ROUTE_SPEAKER)` —— InCallUI 适配层
-3. `InCallService.setAudioRoute(CallAudioState.ROUTE_SPEAKER)` —— 直调 AOSP 框架 API
+`AudioModeProvider.setAudioMode(ROUTE_SPEAKER)` 只会更新 InCallUI 的**内部状态**，
+并不会真正把音频路由请求下发给系统 Telecom 层：
+
+```
+setAudioMode(8) → speakerChange: true        ← UI 图标亮了
+                → （无 TelecomAdapter.setAudioRoute）
+Telecom: pM_USER_SWITCH_BASELINE_ROUTE        ← 只发了「基线路由」，底层仍在听筒
+```
+
+而用户手动点免提按钮时的完整链路是：
+
+```
+CallButtonPresenter.onSpeakerClick()
+  → setAudioMode(8)          → speakerChange: true
+  → TelecomAdapter.setAudioRoute(8)
+  → Telecom: pM_USER_SWITCH_SPEAKER            ← 真正切到扬声器 ✓
+```
+
+所以本模块的免提实现是**显式调用 `TelecomAdapter.setAudioRoute(ROUTE_SPEAKER)`**，
+让 Telecom 真正发出 `pM_USER_SWITCH_SPEAKER`，再同步 `setAudioMode` 保证 UI 图标一致。
+
+配套的两点：
+
+- **时机**：接听刚完成时通话状态尚未同步，InCallUI 内部的 `isAudio()` 判断会返回 false，
+  免提请求被静默丢弃。因此改为轮询等待 telecom 层 `state == ACTIVE` 再触发，失败最多重试 12 次。
+- **兜底**：hook `CallButtonPresenter.onSpeakerClick` 缓存真实实例，
+  用户手动点过一次后，自动免提可直接复用这条完全相同的路径。
 
 ---
 
