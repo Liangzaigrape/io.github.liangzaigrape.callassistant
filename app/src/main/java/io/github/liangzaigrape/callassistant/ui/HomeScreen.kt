@@ -53,7 +53,7 @@ fun HomeScreen() {
     androidx.compose.runtime.LaunchedEffect(Unit) {
         rootOk = withContext(Dispatchers.IO) { RootShell.hasRoot() }
         xposedActive = App.xposedService != null
-        // LSPosed 服务连接后重新读取配置（remote preferences 可能已有值）
+        // 尝试读取持久化配置（remote preferences 若已连上则能取到真实值）
         cfg = withContext(Dispatchers.IO) { CallConfig.refresh() }
     }
 
@@ -62,7 +62,9 @@ fun HomeScreen() {
     androidx.compose.runtime.LaunchedEffect(serviceConnected) {
         xposedActive = serviceConnected
         if (serviceConnected) {
-            cfg = withContext(Dispatchers.IO) { CallConfig.refresh() }
+            // 服务连上 → 从共享存储采纳真实配置（绝不写入默认值）
+            cfg = withContext(Dispatchers.IO) { CallConfig.adoptStored() }
+            delayInput = cfg.autoAnswerDelayMs.toString()
             hookTargets = withContext(Dispatchers.IO) {
                 runCatching {
                     App.xposedService?.runningTargets
@@ -226,6 +228,25 @@ fun HomeScreen() {
                         summary = "作用域：com.android.incallui · DexKit 动态适配 · miuix 0.9.5",
                         onClick = {
                             openRepoPage(context)
+                        },
+                    )
+                    ArrowPreference(
+                        title = "重置配置为默认值",
+                        summary = "若开关状态或延迟数值异常，可重置后再重新设置",
+                        onClick = {
+                            scope.launch(Dispatchers.IO) {
+                                val ok = CallConfig.save(CallConfig())
+                                withContext(Dispatchers.Main) {
+                                    if (ok) {
+                                        cfg = CallConfig()
+                                        delayInput = CallConfig().autoAnswerDelayMs.toString()
+                                        showDelayDialog = false
+                                        Toast.makeText(context, "配置已重置为默认值", Toast.LENGTH_SHORT).show()
+                                    } else {
+                                        Toast.makeText(context, "重置失败：无法写入配置存储", Toast.LENGTH_LONG).show()
+                                    }
+                                }
+                            }
                         },
                     )
                 }

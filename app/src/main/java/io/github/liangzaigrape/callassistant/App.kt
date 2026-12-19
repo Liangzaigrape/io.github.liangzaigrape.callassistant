@@ -35,17 +35,17 @@ class App : Application(), XposedServiceHelper.OnServiceListener {
         xposedService = service
         _serviceConnected.value = true
         Log.i(TAG, "XposedService 已连接: framework=${service.frameworkName} ${service.frameworkVersion}")
-        // 服务可用时立刻把当前配置写入共享存储，并自检读写通道
+
+        // 服务可用后，从共享存储中**读取真实配置**（而非写入）。
+        //
+        // ⚠️ 这里绝不能调用 save()：App 冷启动时 LSPosed 服务是异步绑定的，
+        // 此时内存里可能还是「默认值」（全开 + 3000ms）。若把默认值写回共享存储，
+        // 会覆盖用户此前保存的真实设置 —— 表现为关掉开关、重开 App 后又变回默认开启。
         try {
-            val current = CallConfig.current()
-            val saved = CallConfig.save(current)
-            val reread = CallConfig.refresh()
-            Log.i(
-                TAG,
-                "配置通道自检: saved=$saved, reread=$reread, remote=${service.getRemotePreferences("callassistant_config") != null}"
-            )
+            val stored = CallConfig.adoptStored()
+            Log.i(TAG, "配置已从共享存储读取: $stored")
         } catch (t: Throwable) {
-            Log.e(TAG, "配置通道自检异常: ${t.message}")
+            Log.e(TAG, "读取共享配置异常: ${t.message}")
         }
     }
 
