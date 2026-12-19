@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- phone handset shape, white -->
+    <group android:translateX="27" android:translateY="27">
+        <path
+            android:fillColor="#FFFFFF"
+            android:pathData="M6.6,10.8c-1.4,1.4 -2.2,3.3 -1.4,5.2c3.1,7.9 9.1,13.9 17,17c1.9,0.8 3.8,-0 5.2,-1.4l3.5,-3.5c0.7,-0.7 0.6,-1.9 -0.3,-2.4l-5.3,-3.1c-0.7,-0.4 -1.6,-0.3 -2.2,0.3l-1.5,1.5c-2.9,-1.5 -5.2,-3.8 -6.7,-6.7l1.5,-1.5c0.6,-0.6 0.7,-1.5 0.3,-2.2l-3.1,-5.3c-0.5,-0.9 -1.7,-1 -2.4,-0.3z" />
+        <!-- signal waves -->
+        <path
+            android:fillColor="#FFFFFF"
+            android:pathData="M38,10c1.5,3.6 1.5,7.6 0,11.2l-3,-1.2c1.1,-2.8 1.1,-5.9 0,-8.7z" />
+        <path
+            android:fillColor="#FFFFFF"
+            android:pathData="M44.5,7.2c2.5,5.9 2.5,12.5 0,18.4l-3,-1.3c2.1,-5 2.1,-10.6 0,-15.7z" />
+    </group>
+</vector>

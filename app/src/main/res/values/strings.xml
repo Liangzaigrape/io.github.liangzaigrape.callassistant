@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">接听助手</string>
+    <string name="app_description">为小米 HyperOS 打造的自动接听与免提 Xposed 模块（LSP API 102 + DexKit 动态适配）</string>
+</resources>
