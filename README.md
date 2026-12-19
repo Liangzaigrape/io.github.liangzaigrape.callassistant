@@ -101,7 +101,7 @@ com.android.incallui
 ### 从源码构建
 
 ```bash
-git clone https://github.com/Liangzaigrape/CallAssistant.git
+git clone https://github.com/Liangzaigrape/io.github.liangzaigrape.callassistant.git
 cd CallAssistant
 
 # 配置 SDK 路径

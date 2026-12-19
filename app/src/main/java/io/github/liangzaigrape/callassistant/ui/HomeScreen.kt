@@ -236,7 +236,7 @@ fun HomeScreen() {
 }
 
 /** 仓库地址 */
-private const val REPO_URL = "https://github.com/Liangzaigrape/CallAssistant"
+private const val REPO_URL = "https://github.com/Liangzaigrape/io.github.liangzaigrape.callassistant"
 
 /**
  * 「模块信息」点击后跳转到系统外部浏览器打开项目仓库页面。
